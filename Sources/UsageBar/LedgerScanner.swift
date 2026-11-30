@@ -9,7 +9,11 @@ import Foundation
 /// is walked only as a safety net — at the first scan, every
 /// `fullScanInterval`, when FSEvents lost track (dropped events, moved
 /// directories), after a failed scan, on the refresh button, and on every
-/// scan while the watcher can't run.
+/// scan while the watcher isn't running yet (or can't run).
+///
+/// Not covered by events: a `*.jsonl` symlink whose target lies outside the
+/// projects tree (FSEvents reports the target's path) — picked up by the
+/// periodic walk. Claude Code writes none.
 @MainActor
 final class LedgerScanner: ObservableObject {
     static let shared = LedgerScanner()
@@ -48,8 +52,10 @@ final class LedgerScanner: ObservableObject {
               force || lastStart.map({ now.timeIntervalSince($0) >= Self.interval }) ?? true else { return }
         lastStart = now
         // Watch before walking: a change during the walk is caught either by
-        // the walk or by the next drain.
-        let watching = watcher.isRunning || startWatcher()
+        // the walk or by the next drain. A watcher started just now saw
+        // nothing before this moment, so this scan still walks.
+        let watching = watcher.isRunning
+        if !watching { _ = startWatcher() }
         let changes = watcher.drain()
         if let reason = changes.rescanReason { JSONLines.log("사용량 장부 전체 검사: \(reason)") }
         let scope = Self.scope(changes: changes, watching: watching, lastFullScan: lastFullScan,
