@@ -2,6 +2,8 @@ import Foundation
 
 /// Claude 계정 자동 롤링 — 로컬 Claude Code 로그인의 한도(5h/7d/모델 주간)가
 /// 임계치(95%)에 닿으면 등록된 다음 Claude 계정으로 키체인 자격증명을 교체한다.
+/// 429를 받은 상태면 75%부터 교체하고, 전 계정이 95% 이상이면 활성 계정이
+/// 100%에 닿을 때 가장 여유 있는 계정으로 옮긴다.
 ///
 /// 토큰 계보 소유권 프로토콜 (refresh_token_reused 사고 방지):
 /// - 활성 계정의 계보는 키체인(Claude Code)이 단독 소유한다. 앱은 로컬 행을
@@ -16,6 +18,8 @@ import Foundation
 enum RollingEngine {
     nonisolated static let threshold: Double = 95
     nonisolated static let cooldown: TimeInterval = 10 * 60
+    /// 활성 계정이 429를 받았을 때 교체로 넘어가는 지표 하한.
+    nonisolated static let rateLimitTrip: Double = 75
 
     private(set) static var lastRollAt: Date?
     private static var notifiedExhausted = false
@@ -37,51 +41,99 @@ enum RollingEngine {
         return "\(best.name) \(Int(best.pct))%"
     }
 
-    /// Poller가 매 갱신 주기 끝에 호출. 실제로 롤링했으면 true.
-    static func evaluate(states: [AccountState], store: AccountStore) async -> Bool {
-        guard SettingsStore.shared.load().autoRoll == true else { return false }
-        if let last = lastRollAt, Date().timeIntervalSince(last) < cooldown { return false }
+    /// 롤링 판단 결과.
+    enum Decision {
+        case stay
+        case roll(to: AccountState, reason: String)
+        /// 옮겨 갈 계정이 없음 — 알림만.
+        case exhausted(reason: String)
+    }
+
+    /// 순수 판단 (쿨다운·설정 제외). 규칙:
+    /// 1) 활성 계정이 429이고 마지막 지표가 75% 이상 → 임계 미만 후보로 교체.
+    /// 2) 정상 조회 지표가 95% 이상 → 임계 미만 후보로 교체.
+    /// 3) 후보가 없어도 활성 계정이 실제 100%에 닿으면 100% 미만 계정 중
+    ///    지표가 가장 낮은 계정으로 교체 (전 계정 95% 이상일 때의 마지막 수단).
+    static func decide(
+        states: [AccountState], hasRefreshToken: (Account) -> Bool
+    ) -> Decision {
         guard let local = states.first(where: {
                   $0.account.provider == .claude && $0.account.kind == .localClaudeCLI
               }),
               local.lastError == nil,
-              local.staleNote == nil,  // 지연된 값으로는 롤링 판단하지 않음
-              let t = trip(local.snapshot), t >= threshold else {
-            notifiedExhausted = false
-            return false
-        }
+              let t = trip(local.snapshot) else { return .stay }
 
         let activeEmail = local.account.email
-        guard let target = candidates(
-            states: states, activeEmail: activeEmail, store: store).first else {
+        let reason: String
+        if local.rateLimited {
+            guard t >= rateLimitTrip else { return .stay }
+            reason = "429 · \(tripName(local.snapshot))"
+        } else {
+            guard local.staleNote == nil, t >= threshold else { return .stay }
+            reason = tripName(local.snapshot)
+        }
+
+        if let target = candidates(states: states, activeEmail: activeEmail,
+                                   hasRefreshToken: hasRefreshToken).first {
+            return .roll(to: target, reason: reason)
+        }
+        if !local.rateLimited, local.staleNote == nil, t >= 100,
+           let target = candidates(states: states, activeEmail: activeEmail,
+                                   below: 100, hasRefreshToken: hasRefreshToken)
+               .enumerated()
+               .min(by: { l, r in
+                   let lt = trip(l.element.snapshot) ?? 100, rt = trip(r.element.snapshot) ?? 100
+                   return lt != rt ? lt < rt : l.offset < r.offset
+               })?.element {
+            return .roll(to: target, reason: "\(reason) · 전 계정 \(Int(threshold))%↑")
+        }
+        return .exhausted(reason: reason)
+    }
+
+    /// Poller가 매 갱신 주기 끝에 호출. 실제로 롤링했으면 true.
+    static func evaluate(states: [AccountState], store: AccountStore) async -> Bool {
+        guard SettingsStore.shared.load().autoRoll == true else { return false }
+        if let last = lastRollAt, Date().timeIntervalSince(last) < cooldown { return false }
+
+        let activeEmail = states.first(where: {
+            $0.account.provider == .claude && $0.account.kind == .localClaudeCLI
+        })?.account.email
+        switch decide(states: states, hasRefreshToken: {
+            store.secrets(for: $0.id)?.refreshToken != nil
+        }) {
+        case .stay:
+            notifiedExhausted = false
+            return false
+        case .exhausted(let reason):
             if !notifiedExhausted {
                 notifiedExhausted = true
-                let header = "[!] 계정 롤링 불가 - 전 계정 한도 임박 (\(tripName(local.snapshot)))"
+                let header = "[!] 계정 롤링 불가 - 전 계정 한도 임박 (\(reason))"
                 LocalNotifier.send(
                     title: header,
-                    body: "등록된 모든 Claude 계정이 \(Int(threshold))% 이상입니다.")
+                    body: "등록된 모든 Claude 계정이 \(Int(threshold))% 이상입니다. 활성 계정이 100%에 닿으면 가장 여유 있는 계정으로 교체합니다.")
                 if !SettingsStore.shared.load().isEmpty {
                     _ = await AlertSender.send(header: header, states: states)
                 }
             }
             return false
-        }
-
-        do {
-            try await roll(to: target.account, states: states, store: store,
-                           reason: tripName(local.snapshot), from: activeEmail)
-            return true
-        } catch {
-            LocalNotifier.send(title: "[!] 계정 롤링 실패", body: error.localizedDescription)
-            return false
+        case .roll(let target, let reason):
+            do {
+                try await roll(to: target.account, states: states, store: store,
+                               reason: reason, from: activeEmail)
+                return true
+            } catch {
+                LocalNotifier.send(title: "[!] 계정 롤링 실패", body: error.localizedDescription)
+                return false
+            }
         }
     }
 
     /// 롤링 후보: 우선순위(낮을수록 우선) → 같은 순위면 등록 순서.
-    /// 활성 계정 제외, 리프레시 토큰 보유, 마지막 조회가 정상이며 지표가
-    /// 임계 미만인 Claude 계정만.
+    /// 활성 계정 제외, 리프레시 토큰 보유, 마지막 조회가 정상(429 지연 아님)이며
+    /// 지표가 `below` 미만인 Claude 계정만.
     static func candidates(
-        states: [AccountState], activeEmail: String, store: AccountStore
+        states: [AccountState], activeEmail: String, below: Double = threshold,
+        hasRefreshToken: (Account) -> Bool
     ) -> [AccountState] {
         states.enumerated()
             .filter { _, s in
@@ -90,8 +142,9 @@ enum RollingEngine {
                     && s.account.email.caseInsensitiveCompare(activeEmail) != .orderedSame
                     && s.lastError == nil
                     && s.staleNote == nil
-                    && (trip(s.snapshot).map { $0 < threshold } ?? false)
-                    && store.secrets(for: s.account.id)?.refreshToken != nil
+                    && !s.rateLimited
+                    && (trip(s.snapshot).map { $0 < below } ?? false)
+                    && hasRefreshToken(s.account)
             }
             .sorted { l, r in
                 l.element.account.priority != r.element.account.priority

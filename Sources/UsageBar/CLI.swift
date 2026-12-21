@@ -261,7 +261,8 @@ enum CLI {
                 target = found
             } else {
                 target = await RollingEngine.candidates(
-                    states: board, activeEmail: active, store: store).first
+                    states: board, activeEmail: active,
+                    hasRefreshToken: { store.secrets(for: $0.id)?.refreshToken != nil }).first
             }
             guard let target else {
                 print("교체할 후보 없음 — 전 계정 지표 \(Int(RollingEngine.threshold))% 이상이거나 리프레시 토큰 미보유")

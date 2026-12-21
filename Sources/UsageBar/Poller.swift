@@ -14,6 +14,14 @@ final class Poller: ObservableObject {
         return v >= 30 ? v : 180
     }
 
+    /// 429 뒤 다음 조회까지의 간격. 서버 Retry-After와 무관하게 고정.
+    nonisolated static let rateLimitRetry: TimeInterval = 10 * 60
+
+    nonisolated static func nextDelay(after error: Error, normal: TimeInterval) -> TimeInterval {
+        if case UsageBarError.rateLimited = error { return rateLimitRetry }
+        return normal
+    }
+
     private let store = AccountStore.shared
     private var loopTask: Task<Void, Never>?
     /// Last seen utilization per account, for threshold-crossing detection.
@@ -114,6 +122,7 @@ final class Poller: ObservableObject {
                     states[idx].snapshot = usage
                     states[idx].lastError = nil
                     states[idx].staleNote = nil
+                    states[idx].rateLimited = false
                     // Follow the identity seen on this fetch (local-CLI login
                     // can switch accounts anytime). Re-baseline alerts so the
                     // switch itself never reads as a threshold crossing.
@@ -126,22 +135,21 @@ final class Poller: ObservableObject {
                     }
                 case .failure(let error):
                     // 429는 일시 스로틀 — 이전 스냅샷이 있으면 그대로 두고
-                    // 라벨 옆에 지연 표시만 한다. 서버가 Retry-After를 주면
-                    // 그 계정의 다음 조회를 그만큼 미룬다 (최소 3분, 30분 캡).
-                    if case UsageBarError.rateLimited(let after) = error {
-                        if let after {
-                            delay = min(max(after, normalInterval), 1800)
-                        }
+                    // 라벨 옆에 지연 표시만 한다. Retry-After는 보수적으로
+                    // 잡혀 있어 따르지 않고 고정 10분 뒤 다시 조회한다.
+                    delay = Self.nextDelay(after: error, normal: normalInterval)
+                    if case UsageBarError.rateLimited = error {
+                        states[idx].rateLimited = true
                         if states[idx].snapshot != nil {
-                            states[idx].staleNote = delay > normalInterval
-                                ? "429로 인해 지연됨 · 재시도 \(Int((delay / 60).rounded()))분 뒤"
-                                : "429로 인해 지연됨"
+                            states[idx].staleNote =
+                                "429로 인해 지연됨 · 재시도 \(Int((delay / 60).rounded()))분 뒤"
                             states[idx].lastError = nil
                         } else {
                             states[idx].lastError = error.localizedDescription
                             states[idx].staleNote = nil
                         }
                     } else {
+                        states[idx].rateLimited = false
                         states[idx].lastError = error.localizedDescription
                         states[idx].staleNote = nil
                     }
