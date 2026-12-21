@@ -99,6 +99,9 @@ struct AccountState: Identifiable, Equatable {
     /// 최신 조회가 일시 실패(429 레이트리밋 등)해 지금 보이는 스냅샷이
     /// 이전 값일 때의 안내 문구. 성공 조회가 오면 지워진다.
     var staleNote: String?
+    /// 최신 조회가 429였는지. 스냅샷이 남아 있어도 롤링 판단에서 따로 본다
+    /// (RollingEngine.rateLimitTrip 이상이면 교체).
+    var rateLimited: Bool = false
 
     var id: UUID { account.id }
 

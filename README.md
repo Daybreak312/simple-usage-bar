@@ -67,7 +67,11 @@ rm -rf /tmp/cx
 
 - 후보는 **우선순위 → 등록 순서**로 고른다. 우선순위는 계정별 설정(기본 1,
   낮을수록 우선)이며 지표 95% 미만·리프레시 토큰 보유 계정만 후보가 된다.
-  전부 한도 임박이면 교체하지 않고 알림만 보낸다. 교체 간 최소 10분 쿨다운.
+  전부 95% 이상이면 알림만 보내고, 활성 계정이 실제 100%에 닿으면 100% 미만 중
+  지표가 가장 낮은 계정으로 교체한다. 교체 간 최소 10분 쿨다운.
+- 사용량 조회가 429면 Retry-After와 무관하게 10분 뒤 다시 조회한다. 활성 계정이
+  429인 동안에도 마지막 지표가 75% 이상이면 교체한다. 429 받은 계정은 후보에서 뺀다.
+  초기화 시각이 지난 5h/7d 창은 판단 지표에서 뺀다(묵은 값으로 교체하지 않음).
   우선순위 변경: 팝오버에서 계정 행 호버 → `P1` 메뉴, 또는
   `usagebar priority <email> <1-9>`.
 - **계보 보존 프로토콜:** 교체 전에 현 활성 계정의 키체인 아이템을 통째로 앱에
@@ -75,6 +79,16 @@ rm -rf /tmp/cx
   교체 직전 한 번 리프레시해 유효한 액세스 토큰을 넘기므로, 교체 직후 claude를
   실행하지 않아도 모니터링이 끊기지 않는다. 활성 계정과 중복되는 저장 행은
   섀도 처리(비표시·비폴링)되어 Claude Code와 토큰 갱신이 경합하지 않는다.
+- **한도 도달 훅(선택):** Claude Code 관리 설정에 `StopFailure`(`rate_limit`) 훅을
+  설치하면, 어떤 claude 호출이든 구독 한도로 턴이 끝나는 순간 `claude/limit-hits.jsonl`에
+  한 줄이 남는다. 앱은 15초 안에 이를 보고 로컬 계정을 다시 조회해, 지표가 75% 이상이면
+  실제 100%로 보고 교체한다(마지막 교체 전·15분 지난 기록은 무시). 관리 설정은
+  `--setting-sources`·`--safe-mode`·전용 `CLAUDE_CONFIG_DIR`로 사용자 설정을 격리한
+  호출(Prism 등)에도 적용된다(2.1.286 실측).
+
+  ```bash
+  usagebar hook print | sudo tee "/Library/Application Support/ClaudeCode/managed-settings.d/usagebar-limit-hit.json" >/dev/null
+  ```
 - 교체 시 네이티브 알림 + (설정돼 있으면) 웹훅 알림이 나간다.
 - 구버전(스코프 3종)으로 등록한 계정으로 교체하면 claude 핵심 기능(추론)은
   동작하나 일부 기능(세션 동기화·MCP·파일 업로드) 스코프가 없다 — OAuth로
@@ -97,6 +111,7 @@ rm -rf /tmp/cx
 | `usagebar add-codex <auth.json \| ->` | Codex 계정 추가 |
 | `usagebar remove <uuid-prefix>` | 계정 제거 |
 | `usagebar roll [--to <email>] [--dry-run]` | Claude Code 키체인 로그인 교체 |
+| `usagebar hook print` | 한도 도달 기록용 Claude Code 관리 설정 훅 JSON (설치는 sudo) |
 | `usagebar stats [--days N] [--json] [--refresh]` | 이 맥 사용량 장부 — 일별·모델별 토큰과 API 환산 비용 ([사용량 장부](#사용량-장부-이-맥-전체-토큰--api-환산-비용)) |
 
 ## 데이터 위치
@@ -113,6 +128,8 @@ rm -rf /tmp/cx
   - `roll-history.jsonl` — 키체인 로그인 교체 기록. 교체가 확정(키체인 재검증 통과)된
     뒤에만 `{"v":1,"ts":<ms>,"from":<이메일|null>,"to":<이메일>,"reason":…}` 1줄.
     자동 롤링·팝오버 전환·`usagebar roll` 모두 기록되고 `--dry-run`·실패·원복은 기록되지 않는다. 400일 보존.
+  - `limit-hits.jsonl` — 한도 도달 훅 기록(앱이 아니라 훅이 씀). `{"v":1,"ts":<ms>,"error":"rate_limit"}`
+    1줄씩, 500줄을 넘으면 최근 50줄만 남긴다.
   - `ledger.sqlite` — 이 맥 사용량 장부(SQLite WAL): 로컬 날짜×모델별 토큰 합계, 집계 시작 시각,
     세션 기록 파일별 읽은 위치, 중복 제거 키. 400일 보존. 아래 「사용량 장부」 절.
   - `prices.json` — LiteLLM 단가표의 Claude 부분 캐시(하루 1회 갱신).
