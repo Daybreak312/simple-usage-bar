@@ -77,7 +77,9 @@ enum RollingEngine {
                                    hasRefreshToken: hasRefreshToken).first {
             return .roll(to: target, reason: reason)
         }
-        if !local.rateLimited, local.staleNote == nil, t >= 100,
+        // 429여도 마지막 스냅샷이 이미 100%면 실제 도달로 본다 — 한도에 닿은
+        // 계정은 조회도 429를 받기 쉬워 다음 정상 조회를 기다리면 늦는다.
+        if t >= 100,
            let target = candidates(states: states, activeEmail: activeEmail,
                                    below: 100, hasRefreshToken: hasRefreshToken)
                .enumerated()

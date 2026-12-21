@@ -73,6 +73,10 @@ final class RollingDecisionTests: XCTestCase {
         first.account.rollPriority = 0  // 우선순위보다 여유(낮은 지표)가 먼저
         let d = decide([local(100), first, stored("c@example.com", 96), stored("d@example.com", 100)])
         XCTAssertEqual(rolledTo(d), "c@example.com")
+        // 활성 계정 조회가 429여도 마지막 값이 100%면 같은 규칙.
+        XCTAssertEqual(
+            rolledTo(decide([local(100, rateLimited: true), stored("b@example.com", 96)])),
+            "b@example.com")
         // 전부 100%면 옮길 곳 없음.
         XCTAssertTrue(isExhausted(decide([local(100), stored("b@example.com", 100)])))
     }
