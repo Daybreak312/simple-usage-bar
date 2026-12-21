@@ -11,7 +11,7 @@ import Foundation
 enum CLI {
     static func shouldRun(_ args: [String]) -> Bool {
         guard args.count > 1 else { return false }
-        return ["check", "list", "add-claude", "add-codex", "remove", "roll", "priority", "update", "webhook", "notify", "parse-codex", "stats", "help", "--help"]
+        return ["check", "list", "add-claude", "add-codex", "remove", "roll", "priority", "update", "webhook", "notify", "parse-codex", "stats", "hook", "help", "--help"]
             .contains(args[1])
     }
 
@@ -182,6 +182,21 @@ enum CLI {
             LocalNotifier.send(title: title, body: body)
             // UN 전달이 비동기라 프로세스가 바로 죽으면 유실됨 — 잠깐 대기.
             try? await Task.sleep(nanoseconds: 1_500_000_000)
+            return 0
+
+        case "hook":
+            // usagebar hook print — Claude Code 관리 설정 드롭인(한도 도달 기록 훅).
+            guard args.count > 2, args[2] == "print" else {
+                print("사용법: usagebar hook print")
+                return 1
+            }
+            print(LimitHitStore.managedSettingsJSON())
+            FileHandle.standardError.write(Data("""
+            # 설치(관리자 권한, 모든 claude 호출에 적용):
+            #   usagebar hook print | sudo tee "\(LimitHitStore.dropInDirectory)/\(LimitHitStore.dropInName)" >/dev/null
+            # 기록 파일: ~/Library/Application Support/UsageBar/claude/\(LimitHitStore.fileName)
+
+            """.utf8))
             return 0
 
         case "update":
@@ -395,5 +410,6 @@ enum CLI {
           usagebar webhook slack|discord <url> | clear | show | test
           usagebar stats [--days N] [--json] [--refresh]   이 맥의 일별·모델별 토큰과 API 환산 비용
           usagebar parse-codex     wham/usage JSON(stdin) 파싱 결과 확인 (디버그)
+          usagebar hook print      한도 도달 기록용 Claude Code 관리 설정 훅 JSON 출력
     """
 }

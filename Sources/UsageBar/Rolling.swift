@@ -20,6 +20,8 @@ enum RollingEngine {
     nonisolated static let cooldown: TimeInterval = 10 * 60
     /// 활성 계정이 429를 받았을 때 교체로 넘어가는 지표 하한.
     nonisolated static let rateLimitTrip: Double = 75
+    /// 훅 한도 도달 기록을 유효하게 보는 시간.
+    nonisolated static let limitHitWindow: TimeInterval = 15 * 60
 
     private(set) static var lastRollAt: Date?
     private static var notifiedExhausted = false
@@ -28,6 +30,20 @@ enum RollingEngine {
     static func trip(_ snap: UsageSnapshot?) -> Double? {
         guard let snap else { return nil }
         return [snap.fiveHour?.percent, snap.sevenDay?.percent, snap.modelWeeklyMax]
+            .compactMap { $0 }.max()
+    }
+
+    /// 판단용 지표: 초기화 시각(resetsAt)이 이미 지난 5h/7d 창은 뺀다 —
+    /// 429가 이어져 스냅샷이 갱신되지 않아도 초기화된 창의 옛 값으로 판단하지
+    /// 않도록. 모델 주간 값은 초기화 시각을 몰라 그대로 쓴다.
+    static func liveTrip(_ snap: UsageSnapshot?, now: Date) -> Double? {
+        guard let snap else { return nil }
+        let live: (WindowUsage?) -> Double? = { w in
+            guard let w else { return nil }
+            if let r = w.resetsAt, r <= now { return 0 }
+            return w.percent
+        }
+        return [live(snap.fiveHour), live(snap.sevenDay), snap.modelWeeklyMax]
             .compactMap { $0 }.max()
     }
 
@@ -54,18 +70,30 @@ enum RollingEngine {
     /// 2) 정상 조회 지표가 95% 이상 → 임계 미만 후보로 교체.
     /// 3) 후보가 없어도 활성 계정이 실제 100%에 닿으면 100% 미만 계정 중
     ///    지표가 가장 낮은 계정으로 교체 (전 계정 95% 이상일 때의 마지막 수단).
+    /// 4) Claude Code 훅의 한도 도달 기록(`limitHitAt`)이 마지막 교체 뒤·15분 안이고
+    ///    로컬 지표가 75% 이상이면 실제 100%로 본다. 75% 미만이면 다른 토큰을
+    ///    쓴 프로세스의 기록일 수 있어 무시한다.
     static func decide(
-        states: [AccountState], hasRefreshToken: (Account) -> Bool
+        states: [AccountState], now: Date = Date(), limitHitAt: Date? = nil,
+        lastRollAt: Date? = nil, hasRefreshToken: (Account) -> Bool
     ) -> Decision {
         guard let local = states.first(where: {
                   $0.account.provider == .claude && $0.account.kind == .localClaudeCLI
               }),
               local.lastError == nil,
-              let t = trip(local.snapshot) else { return .stay }
+              let observed = liveTrip(local.snapshot, now: now) else { return .stay }
+
+        let hitFresh = limitHitAt.map { hit in
+            now.timeIntervalSince(hit) <= limitHitWindow && (lastRollAt.map { hit > $0 } ?? true)
+        } ?? false
+        let limitHit = hitFresh && observed >= rateLimitTrip
+        let t = limitHit ? 100 : observed
 
         let activeEmail = local.account.email
         let reason: String
-        if local.rateLimited {
+        if limitHit {
+            reason = "한도 도달(훅) · \(tripName(local.snapshot))"
+        } else if local.rateLimited {
             guard t >= rateLimitTrip else { return .stay }
             reason = "429 · \(tripName(local.snapshot))"
         } else {
@@ -73,18 +101,19 @@ enum RollingEngine {
             reason = tripName(local.snapshot)
         }
 
-        if let target = candidates(states: states, activeEmail: activeEmail,
+        if let target = candidates(states: states, activeEmail: activeEmail, now: now,
                                    hasRefreshToken: hasRefreshToken).first {
             return .roll(to: target, reason: reason)
         }
         // 429여도 마지막 스냅샷이 이미 100%면 실제 도달로 본다 — 한도에 닿은
         // 계정은 조회도 429를 받기 쉬워 다음 정상 조회를 기다리면 늦는다.
         if t >= 100,
-           let target = candidates(states: states, activeEmail: activeEmail,
-                                   below: 100, hasRefreshToken: hasRefreshToken)
+           let target = candidates(states: states, activeEmail: activeEmail, below: 100,
+                                   now: now, hasRefreshToken: hasRefreshToken)
                .enumerated()
                .min(by: { l, r in
-                   let lt = trip(l.element.snapshot) ?? 100, rt = trip(r.element.snapshot) ?? 100
+                   let lt = liveTrip(l.element.snapshot, now: now) ?? 100
+                   let rt = liveTrip(r.element.snapshot, now: now) ?? 100
                    return lt != rt ? lt < rt : l.offset < r.offset
                })?.element {
             return .roll(to: target, reason: "\(reason) · 전 계정 \(Int(threshold))%↑")
@@ -93,14 +122,17 @@ enum RollingEngine {
     }
 
     /// Poller가 매 갱신 주기 끝에 호출. 실제로 롤링했으면 true.
-    static func evaluate(states: [AccountState], store: AccountStore) async -> Bool {
+    static func evaluate(
+        states: [AccountState], store: AccountStore, limitHitAt: Date? = nil
+    ) async -> Bool {
         guard SettingsStore.shared.load().autoRoll == true else { return false }
         if let last = lastRollAt, Date().timeIntervalSince(last) < cooldown { return false }
 
         let activeEmail = states.first(where: {
             $0.account.provider == .claude && $0.account.kind == .localClaudeCLI
         })?.account.email
-        switch decide(states: states, hasRefreshToken: {
+        switch decide(states: states, limitHitAt: limitHitAt, lastRollAt: lastRollAt,
+                      hasRefreshToken: {
             store.secrets(for: $0.id)?.refreshToken != nil
         }) {
         case .stay:
@@ -135,7 +167,7 @@ enum RollingEngine {
     /// 지표가 `below` 미만인 Claude 계정만.
     static func candidates(
         states: [AccountState], activeEmail: String, below: Double = threshold,
-        hasRefreshToken: (Account) -> Bool
+        now: Date = Date(), hasRefreshToken: (Account) -> Bool
     ) -> [AccountState] {
         states.enumerated()
             .filter { _, s in
@@ -145,7 +177,7 @@ enum RollingEngine {
                     && s.lastError == nil
                     && s.staleNote == nil
                     && !s.rateLimited
-                    && (trip(s.snapshot).map { $0 < below } ?? false)
+                    && (liveTrip(s.snapshot, now: now).map { $0 < below } ?? false)
                     && hasRefreshToken(s.account)
             }
             .sorted { l, r in

@@ -29,6 +29,10 @@ final class Poller: ObservableObject {
     private var prevPercents: [UUID: (five: Double?, seven: Double?)] = [:]
     /// Per-account next poll time — each account runs its own cadence.
     private var nextDue: [UUID: Date] = [:]
+    /// Claude Code 훅이 남긴 최신 한도 도달 시각(LimitHitStore)과 그 파일의
+    /// 마지막으로 본 수정 시각.
+    private var limitHitAt: Date?
+    private var limitHitFileMtime: Date?
 
     /// Account pinned to the menu bar label; nil = worst across all accounts.
     @Published var pinnedAccountId: UUID?
@@ -48,9 +52,28 @@ final class Poller: ObservableObject {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 // 사용량 장부: 세션 기록 증분 집계(백그라운드, 1분 이내 주기).
                 LedgerScanner.shared.scanIfDue()
+                await self?.checkLimitHit()
                 await self?.refreshDue()
             }
         }
+    }
+
+    /// 훅 기록 파일이 바뀌었고 새 한도 도달 기록이면 로컬 계정을 바로 다시
+    /// 조회한다 — 조회 끝의 evaluate가 그 기록으로 교체를 판단한다.
+    private func checkLimitHit() async {
+        let hits = LimitHitStore.shared
+        guard let mtime = hits.modifiedAt(), mtime != limitHitFileMtime else { return }
+        let first = limitHitFileMtime == nil
+        limitHitFileMtime = mtime
+        hits.trimIfNeeded()
+        guard let latest = hits.latest(), latest != limitHitAt else { return }
+        limitHitAt = latest
+        // 앱 시작 직후 처음 읽은 옛 기록은 다음 정규 조회 때 함께 판단한다.
+        if first { return }
+        let locals = states.filter {
+            $0.account.provider == .claude && $0.account.kind == .localClaudeCLI
+        }
+        if !locals.isEmpty { await refresh(locals) }
     }
 
     func reloadAccounts() {
@@ -163,7 +186,7 @@ final class Poller: ObservableObject {
         lastRefresh = Date()
         fireThresholdAlerts()
 
-        if await RollingEngine.evaluate(states: visibleStates, store: store) {
+        if await RollingEngine.evaluate(states: visibleStates, store: store, limitHitAt: limitHitAt) {
             // Rolled: pick up harvested rows and re-read the keychain identity
             // right away. The follow-up refresh can't roll again (cooldown).
             reloadAccounts()
